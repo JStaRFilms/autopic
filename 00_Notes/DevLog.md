@@ -12,4 +12,6 @@
 
 ### 2026-03-15 - Initial Setup
 - [x] Create project
-- [ ] 
+- [x] Define MVP scope for subject-aware batch editor
+- [ ] Build processing pipeline
+- [ ] Build local preview/export UI

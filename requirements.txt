@@ -1,0 +1,4 @@
+gradio>=5.0,<6.0
+numpy>=1.26,<2.0
+opencv-contrib-python>=4.10,<5.0
+pillow>=10.4,<11.0

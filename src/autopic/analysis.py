@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+from math import log2
+
+import numpy as np
+import cv2
+from PIL import Image, ImageOps
+
+from .models import SubjectStats
+
+MIDDLE_GREY_LINEAR = 0.18
+TARGET_SUBJECT_BODY_LINEAR = 0.16
+TARGET_SUBJECT_HIGHLIGHT_LINEAR = 0.50
+TARGET_SUBJECT_STOPS = 3.8
+MAX_AUTO_EXPOSURE_EV = 1.0
+MIN_AUTO_EXPOSURE_EV = -2.0
+MASK_THRESHOLD = 0.35
+MIN_SUBJECT_COVERAGE = 0.01
+ANALYSIS_MAX_DIMENSION = 960
+
+
+def load_rgb_image(path: str) -> Image.Image:
+    return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+
+
+def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
+    return np.where(
+        rgb <= 0.04045,
+        rgb / 12.92,
+        ((rgb + 0.055) / 1.055) ** 2.4,
+    )
+
+
+def linear_to_srgb(rgb: np.ndarray) -> np.ndarray:
+    return np.where(
+        rgb <= 0.0031308,
+        rgb * 12.92,
+        1.055 * np.power(rgb, 1 / 2.4) - 0.055,
+    )
+
+
+def resize_for_analysis(image: Image.Image) -> Image.Image:
+    width, height = image.size
+    max_dimension = max(width, height)
+    if max_dimension <= ANALYSIS_MAX_DIMENSION:
+        return image
+    scale = ANALYSIS_MAX_DIMENSION / max_dimension
+    new_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+    return image.resize(new_size, Image.Resampling.LANCZOS)
+
+
+def build_center_weight_mask(height: int, width: int) -> np.ndarray:
+    yy, xx = np.mgrid[0:height, 0:width]
+    x = (xx - (width - 1) / 2) / max(width * 0.32, 1)
+    y = (yy - (height - 1) / 2) / max(height * 0.42, 1)
+    distance = x * x + y * y
+    return np.clip(1.0 - distance, 0.0, 1.0).astype(np.float32)
+
+
+def weighted_quantiles(values: np.ndarray, weights: np.ndarray, quantiles: list[float]) -> np.ndarray:
+    if values.size == 0:
+        return np.zeros(len(quantiles), dtype=np.float32)
+
+    sorter = np.argsort(values)
+    sorted_values = values[sorter]
+    sorted_weights = weights[sorter]
+    cumulative = np.cumsum(sorted_weights) - 0.5 * sorted_weights
+    total = cumulative[-1] + 0.5 * sorted_weights[-1]
+
+    if total <= 0:
+        return np.zeros(len(quantiles), dtype=np.float32)
+
+    normalized = cumulative / total
+    return np.interp(quantiles, normalized, sorted_values).astype(np.float32)
+
+
+def render_mask_overlay(image: Image.Image, mask: np.ndarray) -> Image.Image:
+    rgb = np.asarray(image, dtype=np.float32)
+    tint = np.zeros_like(rgb)
+    tint[..., 1] = 180
+    tint[..., 2] = 255
+    alpha = np.clip(mask[..., None] * 0.45, 0.0, 0.45)
+    blended = rgb * (1.0 - alpha) + tint * alpha
+    return Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), mode="RGB")
+
+
+class SubjectAnalyzer:
+    def __init__(self) -> None:
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        self._face_cascade = cv2.CascadeClassifier(cascade_path)
+        self._hog = cv2.HOGDescriptor()
+        self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+
+    def analyze(self, image: Image.Image) -> tuple[np.ndarray, SubjectStats]:
+        analysis_image = resize_for_analysis(image)
+        image_rgb_uint8 = np.asarray(analysis_image, dtype=np.uint8)
+        image_rgb = image_rgb_uint8.astype(np.float32) / 255.0
+        linear_rgb = srgb_to_linear(image_rgb)
+        luminance = (
+            0.2126 * linear_rgb[..., 0]
+            + 0.7152 * linear_rgb[..., 1]
+            + 0.0722 * linear_rgb[..., 2]
+        )
+
+        raw_mask, has_subject, note = self._detect_subject_mask(image_rgb_uint8)
+        if raw_mask is None:
+            raw_mask = build_center_weight_mask(*luminance.shape)
+            has_subject = False
+            note = "No subject mask detected; using center-weighted fallback."
+
+        coverage = float((raw_mask >= MASK_THRESHOLD).mean())
+        if coverage < MIN_SUBJECT_COVERAGE:
+            raw_mask = build_center_weight_mask(*luminance.shape)
+            coverage = float((raw_mask >= MASK_THRESHOLD).mean())
+            has_subject = False
+            note = "Subject detection was weak; using center-weighted fallback."
+
+        weights = np.clip(raw_mask.reshape(-1), 1e-4, 1.0)
+        values = luminance.reshape(-1)
+        shadow, body, highlight = weighted_quantiles(values, weights, [0.10, 0.60, 0.90])
+
+        safe_shadow = max(float(shadow), 1e-5)
+        safe_highlight = max(float(highlight), safe_shadow + 1e-5)
+        safe_body = max(float(body), 1e-5)
+
+        ev_from_highlight = log2(TARGET_SUBJECT_HIGHLIGHT_LINEAR / safe_highlight)
+        ev_from_body = log2(TARGET_SUBJECT_BODY_LINEAR / safe_body)
+        auto_exposure_ev = float(
+            np.clip(
+                0.72 * ev_from_highlight + 0.28 * ev_from_body,
+                MIN_AUTO_EXPOSURE_EV,
+                MAX_AUTO_EXPOSURE_EV,
+            )
+        )
+        subject_stops = float(np.clip(log2(safe_highlight / max(safe_shadow, 1e-5)), 0.0, 8.0))
+
+        auto_contrast = float(np.clip(TARGET_SUBJECT_STOPS / max(subject_stops, 0.4), 1.0, 1.6))
+        stats = SubjectStats(
+            has_subject=has_subject,
+            coverage=coverage,
+            shadow_luma=safe_shadow,
+            body_luma=safe_body,
+            highlight_luma=safe_highlight,
+            subject_stops=subject_stops,
+            auto_exposure_ev=auto_exposure_ev,
+            auto_contrast=auto_contrast,
+            note=note,
+        )
+        return raw_mask.astype(np.float32), stats
+
+    def _detect_subject_mask(self, image_rgb: np.ndarray) -> tuple[np.ndarray | None, bool, str]:
+        height, width = image_rgb.shape[:2]
+        gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+
+        face_mask, face_count = self._face_mask(gray, height, width)
+        if face_mask is not None:
+            return face_mask, True, f"Detected {face_count} face region(s); expanded them into a subject mask."
+
+        person_mask, person_count = self._person_mask(image_rgb, height, width)
+        if person_mask is not None:
+            return person_mask, True, f"Detected {person_count} person region(s); using person bounding boxes as the subject mask."
+
+        return None, False, "No face or person detected."
+
+    def _face_mask(self, gray: np.ndarray, height: int, width: int) -> tuple[np.ndarray | None, int]:
+        faces = self._face_cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.08,
+            minNeighbors=5,
+            minSize=(max(48, width // 18), max(48, height // 18)),
+        )
+        if len(faces) == 0:
+            return None, 0
+
+        mask = np.zeros((height, width), dtype=np.float32)
+        yy, xx = np.mgrid[0:height, 0:width]
+
+        for x, y, w, h in faces:
+            cx = x + w / 2
+            cy = y + h / 2
+            rx = max(w * 1.65, 1.0)
+            ry = max(h * 3.6, 1.0)
+            shifted_cy = cy + h * 1.25
+            ellipse = ((xx - cx) / rx) ** 2 + ((yy - shifted_cy) / ry) ** 2
+            local = np.clip(1.0 - ellipse, 0.0, 1.0)
+            mask = np.maximum(mask, local.astype(np.float32))
+
+        return mask, len(faces)
+
+    def _person_mask(self, image_rgb: np.ndarray, height: int, width: int) -> tuple[np.ndarray | None, int]:
+        boxes, weights = self._hog.detectMultiScale(
+            image_rgb,
+            winStride=(8, 8),
+            padding=(8, 8),
+            scale=1.03,
+        )
+        if len(boxes) == 0:
+            return None, 0
+
+        mask = np.zeros((height, width), dtype=np.float32)
+        yy, xx = np.mgrid[0:height, 0:width]
+
+        for index, (x, y, w, h) in enumerate(boxes):
+            confidence = float(weights[index]) if len(weights) > index else 1.0
+            if confidence < 0.1:
+                continue
+
+            cx = x + w / 2
+            cy = y + h / 2
+            rx = max(w * 0.72, 1.0)
+            ry = max(h * 0.58, 1.0)
+            ellipse = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
+            local = np.clip(1.0 - ellipse, 0.0, 1.0) * min(confidence + 0.25, 1.0)
+            mask = np.maximum(mask, local.astype(np.float32))
+
+        if float(mask.max()) <= 0:
+            return None, 0
+        return mask, len(boxes)
