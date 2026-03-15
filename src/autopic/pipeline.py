@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 from .analysis import MIDDLE_GREY_LINEAR, SubjectAnalyzer, linear_to_srgb, load_rgb_image, render_mask_overlay, srgb_to_linear
-from .models import AnalysisRecord, StyleReference, SubjectStats
+from .models import AnalysisRecord, ProcessorConfig, StyleReference, SubjectStats
 
 
 def apply_pivot_contrast(linear_rgb: np.ndarray, factor: float, pivot: float = MIDDLE_GREY_LINEAR) -> np.ndarray:
@@ -16,7 +16,7 @@ def apply_pivot_contrast(linear_rgb: np.ndarray, factor: float, pivot: float = M
     return np.clip(contrasted, 0.0, None)
 
 
-def compress_highlights(linear_rgb: np.ndarray, knee: float = 0.70) -> np.ndarray:
+def compress_highlights(linear_rgb: np.ndarray, knee: float) -> np.ndarray:
     safe_knee = float(np.clip(knee, 0.2, 0.95))
     headroom = max(1.0 - safe_knee, 1e-5)
     over = np.clip(linear_rgb - safe_knee, 0.0, None)
@@ -35,8 +35,20 @@ def format_percent(value: float) -> str:
 
 class AutopicService:
     def __init__(self) -> None:
-        self._analyzer = SubjectAnalyzer()
+        self._config = ProcessorConfig()
+        self._analyzer = SubjectAnalyzer(self._config)
         self._records: dict[str, AnalysisRecord] = {}
+
+    @property
+    def config(self) -> ProcessorConfig:
+        return self._config
+
+    def set_config(self, config: ProcessorConfig) -> None:
+        if config == self._config:
+            return
+        self._config = config
+        self._analyzer.set_config(config)
+        self._records = {}
 
     def scan_paths(self, paths: list[str]) -> list[AnalysisRecord]:
         records: list[AnalysisRecord] = []
@@ -92,7 +104,7 @@ class AutopicService:
 
         exposed = linear_rgb * (2**total_exposure_ev)
         adjusted = apply_pivot_contrast(exposed, total_contrast)
-        protected = compress_highlights(adjusted)
+        protected = compress_highlights(adjusted, self._config.highlight_knee)
         developed = Image.fromarray(
             np.clip(linear_to_srgb(np.clip(protected, 0.0, 1.0)) * 255.0, 0, 255).astype(np.uint8),
             mode="RGB",
@@ -103,7 +115,13 @@ class AutopicService:
 
     def get_effective_settings(self, path: str, exposure_trim_ev: float, contrast_trim: float) -> tuple[float, float]:
         stats = self.get_record(path).stats
-        total_exposure_ev = float(np.clip(stats.auto_exposure_ev + exposure_trim_ev, -2.5, 1.25))
+        total_exposure_ev = float(
+            np.clip(
+                stats.auto_exposure_ev + exposure_trim_ev,
+                self._config.min_auto_exposure_ev - 0.5,
+                self._config.max_auto_exposure_ev + 0.25,
+            )
+        )
         total_contrast = float(np.clip(stats.auto_contrast + contrast_trim, 0.7, 1.9))
         return total_exposure_ev, total_contrast
 
@@ -113,7 +131,7 @@ class AutopicService:
         return StyleReference(
             source_path=path,
             source_name=record.display_name,
-            target_shadow_luma=transform_luma(record.stats.shadow_luma, total_exposure_ev, total_contrast),
+            target_body_luma=transform_luma(record.stats.body_luma, total_exposure_ev, total_contrast),
             target_highlight_luma=transform_luma(record.stats.highlight_luma, total_exposure_ev, total_contrast),
             exposure_ev=total_exposure_ev,
             contrast=total_contrast,
@@ -121,22 +139,36 @@ class AutopicService:
 
     def get_reference_adjustments(self, path: str, reference: StyleReference) -> tuple[float, float]:
         stats = self.get_record(path).stats
-        raw_shadow = max(stats.shadow_luma, 1e-5)
-        raw_highlight = max(stats.highlight_luma, raw_shadow + 1e-5)
-        target_shadow = max(reference.target_shadow_luma, 1e-5)
-        target_highlight = max(reference.target_highlight_luma, target_shadow + 1e-5)
+        raw_body = max(stats.body_luma, 1e-5)
+        raw_highlight = max(stats.highlight_luma, raw_body + 1e-5)
+        target_body = max(reference.target_body_luma, 1e-5)
+        target_highlight = max(reference.target_highlight_luma, target_body + 1e-5)
 
-        shadow_base = np.log2(raw_shadow / MIDDLE_GREY_LINEAR)
+        body_base = np.log2(raw_body / MIDDLE_GREY_LINEAR)
         highlight_base = np.log2(raw_highlight / MIDDLE_GREY_LINEAR)
-        target_shadow_base = np.log2(target_shadow / MIDDLE_GREY_LINEAR)
+        target_body_base = np.log2(target_body / MIDDLE_GREY_LINEAR)
         target_highlight_base = np.log2(target_highlight / MIDDLE_GREY_LINEAR)
 
-        denominator = max(highlight_base - shadow_base, 1e-4)
-        total_contrast = float(np.clip((target_highlight_base - target_shadow_base) / denominator, 0.85, 1.9))
-        total_exposure_ev = float(np.clip((target_shadow_base / total_contrast) - shadow_base, -2.5, 1.25))
+        denominator = max(highlight_base - body_base, 0.15)
+        fitted_contrast = (target_highlight_base - target_body_base) / denominator
+        blend = float(np.clip(self._config.reference_blend, 0.0, 1.0))
+        total_contrast = float(
+            np.clip(
+                blend * fitted_contrast + (1.0 - blend) * reference.contrast,
+                self._config.reference_min_contrast,
+                self._config.reference_max_contrast,
+            )
+        )
+        total_exposure_ev = float(
+            np.clip(
+                (target_body_base / total_contrast) - body_base,
+                self._config.reference_min_exposure_ev,
+                self._config.reference_max_exposure_ev,
+            )
+        )
 
-        exposure_trim_ev = float(np.clip(total_exposure_ev - stats.auto_exposure_ev, -2.0, 2.0))
-        contrast_trim = float(np.clip(total_contrast - stats.auto_contrast, -0.8, 0.8))
+        exposure_trim_ev = float(np.clip(total_exposure_ev - stats.auto_exposure_ev, -1.5, 1.5))
+        contrast_trim = float(np.clip(total_contrast - stats.auto_contrast, -0.6, 0.6))
         return exposure_trim_ev, contrast_trim
 
     def export_one(

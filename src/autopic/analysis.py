@@ -6,14 +6,9 @@ import numpy as np
 import cv2
 from PIL import Image, ImageOps
 
-from .models import SubjectStats
+from .models import ProcessorConfig, SubjectStats
 
 MIDDLE_GREY_LINEAR = 0.18
-TARGET_SUBJECT_BODY_LINEAR = 0.16
-TARGET_SUBJECT_HIGHLIGHT_LINEAR = 0.50
-TARGET_SUBJECT_STOPS = 3.8
-MAX_AUTO_EXPOSURE_EV = 1.0
-MIN_AUTO_EXPOSURE_EV = -2.0
 MASK_THRESHOLD = 0.35
 MIN_SUBJECT_COVERAGE = 0.01
 ANALYSIS_MAX_DIMENSION = 960
@@ -85,11 +80,15 @@ def render_mask_overlay(image: Image.Image, mask: np.ndarray) -> Image.Image:
 
 
 class SubjectAnalyzer:
-    def __init__(self) -> None:
+    def __init__(self, config: ProcessorConfig | None = None) -> None:
         cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         self._face_cascade = cv2.CascadeClassifier(cascade_path)
         self._hog = cv2.HOGDescriptor()
         self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        self._config = config or ProcessorConfig()
+
+    def set_config(self, config: ProcessorConfig) -> None:
+        self._config = config
 
     def analyze(self, image: Image.Image) -> tuple[np.ndarray, SubjectStats]:
         analysis_image = resize_for_analysis(image)
@@ -123,18 +122,26 @@ class SubjectAnalyzer:
         safe_highlight = max(float(highlight), safe_shadow + 1e-5)
         safe_body = max(float(body), 1e-5)
 
-        ev_from_highlight = log2(TARGET_SUBJECT_HIGHLIGHT_LINEAR / safe_highlight)
-        ev_from_body = log2(TARGET_SUBJECT_BODY_LINEAR / safe_body)
+        highlight_weight = float(np.clip(self._config.highlight_weight, 0.0, 1.0))
+        body_weight = 1.0 - highlight_weight
+        ev_from_highlight = log2(self._config.target_highlight_luma / safe_highlight)
+        ev_from_body = log2(self._config.target_body_luma / safe_body)
         auto_exposure_ev = float(
             np.clip(
-                0.72 * ev_from_highlight + 0.28 * ev_from_body,
-                MIN_AUTO_EXPOSURE_EV,
-                MAX_AUTO_EXPOSURE_EV,
+                highlight_weight * ev_from_highlight + body_weight * ev_from_body,
+                self._config.min_auto_exposure_ev,
+                self._config.max_auto_exposure_ev,
             )
         )
         subject_stops = float(np.clip(log2(safe_highlight / max(safe_shadow, 1e-5)), 0.0, 8.0))
 
-        auto_contrast = float(np.clip(TARGET_SUBJECT_STOPS / max(subject_stops, 0.4), 1.0, 1.6))
+        auto_contrast = float(
+            np.clip(
+                self._config.target_subject_stops / max(subject_stops, 0.4),
+                self._config.min_auto_contrast,
+                self._config.max_auto_contrast,
+            )
+        )
         stats = SubjectStats(
             has_subject=has_subject,
             coverage=coverage,

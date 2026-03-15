@@ -47,6 +47,8 @@ def main() -> None:
         assert stats.auto_contrast > 0
         assert isinstance(exposure_trim, float)
         assert isinstance(contrast_trim, float)
+        assert abs(exposure_trim - (-0.5)) < 0.35
+        assert abs(contrast_trim - 0.25) < 0.2
         print(f"Smoke test passed: {exported}")
 
 
