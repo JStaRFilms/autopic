@@ -73,7 +73,7 @@ def _processor_summary(config: ProcessorConfig) -> str:
             f"- Auto exposure clamp: {config.min_auto_exposure_ev:+.2f} to {config.max_auto_exposure_ev:+.2f} EV",
             f"- Auto contrast clamp: {config.min_auto_contrast:.2f}x to {config.max_auto_contrast:.2f}x",
             f"- Highlight rolloff knee: {config.highlight_knee:.2f}",
-            f"- Reference blend: {config.reference_blend:.2f}",
+            f"- Match strength (reference): {config.reference_blend:.2f}",
         ]
     )
 
@@ -115,9 +115,10 @@ def _reference_summary(reference) -> str:
     return "\n".join(
         [
             f"Batch reference: **{reference.source_name}**",
-            f"- Target exposure from reference: {reference.exposure_ev:+.2f} EV",
-            f"- Target contrast from reference: {reference.contrast:.2f}x",
-            "- Whole-batch export will match each image to this look using subject tones, not raw slider copy-paste.",
+            f"- Target subject body (midtone): {_scalar_to_display(reference.target_body_luma)}",
+            f"- Target subject highlight: {_scalar_to_display(reference.target_highlight_luma)}",
+            f"- Target subject range: {reference.target_subject_stops:.2f} stops",
+            "- Batch matching will solve exposure/contrast to hit these targets exactly.",
         ]
     )
 
@@ -300,16 +301,16 @@ def build_app() -> gr.Blocks:
                     target_highlight_luma = gr.Slider(0.20, 0.80, value=default_config.target_highlight_luma, step=0.01, label="Target highlight brightness")
                     target_subject_stops = gr.Slider(2.0, 5.5, value=default_config.target_subject_stops, step=0.1, label="Target subject range (stops)")
                     highlight_weight = gr.Slider(0.0, 1.0, value=default_config.highlight_weight, step=0.01, label="Bias exposure toward highlights")
-                    min_auto_exposure_ev = gr.Slider(-3.0, 0.0, value=default_config.min_auto_exposure_ev, step=0.05, label="Min auto exposure")
-                    max_auto_exposure_ev = gr.Slider(0.0, 2.0, value=default_config.max_auto_exposure_ev, step=0.05, label="Max auto exposure")
-                    min_auto_contrast = gr.Slider(0.6, 1.4, value=default_config.min_auto_contrast, step=0.05, label="Min auto contrast")
-                    max_auto_contrast = gr.Slider(1.0, 2.2, value=default_config.max_auto_contrast, step=0.05, label="Max auto contrast")
+                    min_auto_exposure_ev = gr.Slider(-4.0, 0.0, value=default_config.min_auto_exposure_ev, step=0.05, label="Min auto exposure")
+                    max_auto_exposure_ev = gr.Slider(0.0, 4.0, value=default_config.max_auto_exposure_ev, step=0.05, label="Max auto exposure")
+                    min_auto_contrast = gr.Slider(0.5, 1.5, value=default_config.min_auto_contrast, step=0.05, label="Min auto contrast")
+                    max_auto_contrast = gr.Slider(1.0, 2.5, value=default_config.max_auto_contrast, step=0.05, label="Max auto contrast")
                     highlight_knee = gr.Slider(0.35, 0.95, value=default_config.highlight_knee, step=0.01, label="Highlight rolloff knee")
-                    reference_blend = gr.Slider(0.0, 1.0, value=default_config.reference_blend, step=0.01, label="Reference fit blend")
-                    reference_min_exposure_ev = gr.Slider(-3.0, 0.0, value=default_config.reference_min_exposure_ev, step=0.05, label="Reference min exposure")
-                    reference_max_exposure_ev = gr.Slider(0.0, 2.0, value=default_config.reference_max_exposure_ev, step=0.05, label="Reference max exposure")
-                    reference_min_contrast = gr.Slider(0.6, 1.4, value=default_config.reference_min_contrast, step=0.05, label="Reference min contrast")
-                    reference_max_contrast = gr.Slider(1.0, 2.2, value=default_config.reference_max_contrast, step=0.05, label="Reference max contrast")
+                    reference_blend = gr.Slider(0.0, 1.0, value=default_config.reference_blend, step=0.01, label="Match strength (reference)")
+                    reference_min_exposure_ev = gr.Slider(-4.0, 0.0, value=default_config.reference_min_exposure_ev, step=0.05, label="Reference min exposure")
+                    reference_max_exposure_ev = gr.Slider(0.0, 4.0, value=default_config.reference_max_exposure_ev, step=0.05, label="Reference max exposure")
+                    reference_min_contrast = gr.Slider(0.5, 1.5, value=default_config.reference_min_contrast, step=0.05, label="Reference min contrast")
+                    reference_max_contrast = gr.Slider(1.0, 2.5, value=default_config.reference_max_contrast, step=0.05, label="Reference max contrast")
                 status = gr.Markdown("Upload images, then scan the batch.")
                 reference_status = gr.Markdown(_reference_summary(None))
                 processor_status = gr.Markdown(_processor_summary(default_config))

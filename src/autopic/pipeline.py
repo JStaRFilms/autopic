@@ -103,7 +103,10 @@ class AutopicService:
         total_exposure_ev, total_contrast = self.get_effective_settings(path, exposure_trim_ev, contrast_trim)
 
         exposed = linear_rgb * (2**total_exposure_ev)
-        adjusted = apply_pivot_contrast(exposed, total_contrast)
+        # Pivot contrast around the subject's own body luma for maximum stability
+        # We must expose the pivot as well
+        exposed_pivot = max(record.stats.body_luma, 1e-5) * (2**total_exposure_ev)
+        adjusted = apply_pivot_contrast(exposed, total_contrast, pivot=exposed_pivot)
         protected = compress_highlights(adjusted, self._config.highlight_knee)
         developed = Image.fromarray(
             np.clip(linear_to_srgb(np.clip(protected, 0.0, 1.0)) * 255.0, 0, 255).astype(np.uint8),
@@ -115,60 +118,77 @@ class AutopicService:
 
     def get_effective_settings(self, path: str, exposure_trim_ev: float, contrast_trim: float) -> tuple[float, float]:
         stats = self.get_record(path).stats
+        # Allow a very wide range for the solver
         total_exposure_ev = float(
             np.clip(
                 stats.auto_exposure_ev + exposure_trim_ev,
-                self._config.min_auto_exposure_ev - 0.5,
-                self._config.max_auto_exposure_ev + 0.25,
+                -4.5,
+                4.5,
             )
         )
-        total_contrast = float(np.clip(stats.auto_contrast + contrast_trim, 0.7, 1.9))
+        total_contrast = float(np.clip(stats.auto_contrast + contrast_trim, 0.4, 2.8))
         return total_exposure_ev, total_contrast
 
     def build_style_reference(self, path: str, exposure_trim_ev: float, contrast_trim: float) -> StyleReference:
         record = self.get_record(path)
         total_exposure_ev, total_contrast = self.get_effective_settings(path, exposure_trim_ev, contrast_trim)
+        
+        # Calculate target lumas using the subject's own luma as the pivot
+        pivot = record.stats.body_luma
+        def transform(val):
+            return transform_luma(val, total_exposure_ev, total_contrast, pivot=pivot * (2**total_exposure_ev))
+
         return StyleReference(
             source_path=path,
             source_name=record.display_name,
-            target_body_luma=transform_luma(record.stats.body_luma, total_exposure_ev, total_contrast),
-            target_highlight_luma=transform_luma(record.stats.highlight_luma, total_exposure_ev, total_contrast),
+            target_shadow_luma=transform(record.stats.shadow_luma),
+            target_body_luma=transform(record.stats.body_luma),
+            target_highlight_luma=transform(record.stats.highlight_luma),
+            target_subject_stops=total_contrast * record.stats.subject_stops,
             exposure_ev=total_exposure_ev,
             contrast=total_contrast,
         )
 
     def get_reference_adjustments(self, path: str, reference: StyleReference) -> tuple[float, float]:
         stats = self.get_record(path).stats
-        raw_body = max(stats.body_luma, 1e-5)
-        raw_highlight = max(stats.highlight_luma, raw_body + 1e-5)
-        target_body = max(reference.target_body_luma, 1e-5)
-        target_highlight = max(reference.target_highlight_luma, target_body + 1e-5)
-
-        body_base = np.log2(raw_body / MIDDLE_GREY_LINEAR)
-        highlight_base = np.log2(raw_highlight / MIDDLE_GREY_LINEAR)
-        target_body_base = np.log2(target_body / MIDDLE_GREY_LINEAR)
-        target_highlight_base = np.log2(target_highlight / MIDDLE_GREY_LINEAR)
-
-        denominator = max(highlight_base - body_base, 0.15)
-        fitted_contrast = (target_highlight_base - target_body_base) / denominator
-        blend = float(np.clip(self._config.reference_blend, 0.0, 1.0))
+        
+        # 1. Targets from reference (log space)
+        target_shadow_base = np.log2(max(reference.target_shadow_luma, 1e-5) / MIDDLE_GREY_LINEAR)
+        target_high_base = np.log2(max(reference.target_highlight_luma, 1e-5) / MIDDLE_GREY_LINEAR)
+        target_body_base = np.log2(max(reference.target_body_luma, 1e-5) / MIDDLE_GREY_LINEAR)
+        
+        # 2. Current raw states (log space)
+        curr_shadow_base = np.log2(max(stats.shadow_luma, 1e-5) / MIDDLE_GREY_LINEAR)
+        curr_high_base = np.log2(max(stats.highlight_luma, 1e-5) / MIDDLE_GREY_LINEAR)
+        curr_body_base = np.log2(max(stats.body_luma, 1e-5) / MIDDLE_GREY_LINEAR)
+        
+        # 3. Solve for contrast using the FULL subject range (Shadow to Highlight)
+        # This captures the "pop" and depth much better
+        target_range = target_high_base - target_shadow_base
+        curr_range = max(curr_high_base - curr_shadow_base, 0.1)
+        
         total_contrast = float(
             np.clip(
-                blend * fitted_contrast + (1.0 - blend) * reference.contrast,
+                target_range / curr_range,
                 self._config.reference_min_contrast,
                 self._config.reference_max_contrast,
             )
         )
+        
+        # 4. Solve for exposure to land the body (skin) on target
+        # Since we pivot contrast around the skin, the exposure doesn't care about contrast!
         total_exposure_ev = float(
             np.clip(
-                (target_body_base / total_contrast) - body_base,
+                target_body_base - curr_body_base,
                 self._config.reference_min_exposure_ev,
                 self._config.reference_max_exposure_ev,
             )
         )
 
-        exposure_trim_ev = float(np.clip(total_exposure_ev - stats.auto_exposure_ev, -1.5, 1.5))
-        contrast_trim = float(np.clip(total_contrast - stats.auto_contrast, -0.6, 0.6))
+        blend = float(np.clip(self._config.reference_blend, 0.0, 1.0))
+        exposure_trim_ev = float(total_exposure_ev - stats.auto_exposure_ev) * blend
+        contrast_trim = float(total_contrast - stats.auto_contrast) * blend
+        
         return exposure_trim_ev, contrast_trim
 
     def export_one(

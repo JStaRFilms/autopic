@@ -114,9 +114,10 @@ class SubjectAnalyzer:
             has_subject = False
             note = "Subject detection was weak; using center-weighted fallback."
 
-        weights = np.clip(raw_mask.reshape(-1), 1e-4, 1.0)
+        weights = np.power(raw_mask.reshape(-1), 5.0)
         values = luminance.reshape(-1)
-        shadow, body, highlight = weighted_quantiles(values, weights, [0.10, 0.60, 0.90])
+        # Median (0.50) is the most stable target for skin midtones
+        shadow, body, highlight = weighted_quantiles(values, weights, [0.20, 0.50, 0.92])
 
         safe_shadow = max(float(shadow), 1e-5)
         safe_highlight = max(float(highlight), safe_shadow + 1e-5)
@@ -185,12 +186,21 @@ class SubjectAnalyzer:
         for x, y, w, h in faces:
             cx = x + w / 2
             cy = y + h / 2
-            rx = max(w * 1.65, 1.0)
-            ry = max(h * 3.6, 1.0)
-            shifted_cy = cy + h * 1.25
-            ellipse = ((xx - cx) / rx) ** 2 + ((yy - shifted_cy) / ry) ** 2
-            local = np.clip(1.0 - ellipse, 0.0, 1.0)
-            mask = np.maximum(mask, local.astype(np.float32))
+            
+            # Focused Face/Skin Mask: Focus on the center 'T-zone' and cheeks
+            rx_face = w * 0.65
+            ry_face = h * 0.85
+            ellipse_face = ((xx - cx) / rx_face) ** 2 + ((yy - cy) / ry_face) ** 2
+            mask_face = np.clip(1.2 - ellipse_face, 0.0, 1.0)
+            
+            # Barely include the body/chest (0.1 weight)
+            rx_body = w * 0.9
+            ry_body = h * 1.8
+            shifted_cy = cy + h * 0.6
+            ellipse_body = ((xx - cx) / rx_body) ** 2 + ((yy - shifted_cy) / ry_body) ** 2
+            mask_body = np.clip(1.0 - ellipse_body, 0.0, 1.0) * 0.1
+            
+            mask = np.maximum(mask, np.maximum(mask_face, mask_body).astype(np.float32))
 
         return mask, len(faces)
 
