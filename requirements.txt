@@ -1,4 +1,8 @@
-gradio>=5.0,<6.0
-numpy>=1.26,<2.0
-opencv-contrib-python>=4.10,<5.0
-pillow>=10.4,<11.0
+numpy==2.2.6
+numba==0.62.1
+opencv-contrib-python==4.13.0.92
+pillow==11.3.0
+rawpy==0.28.0
+PySide6-Essentials==6.9.3
+mediapipe==0.10.32
+matplotlib==3.11.2
