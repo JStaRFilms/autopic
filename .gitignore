@@ -34,3 +34,14 @@ coverage/
 *.swp
 
 exports/
+Studio/
+.ruff_cache/
+*.onnx
+*.task
+*.tflite
+*.partial
+*.json
+*.[aA][rR][wW]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
